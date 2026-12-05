@@ -30,14 +30,26 @@ static struct event_times get_event_times(cl_event event)
     return times;
 }
 
-static void print_event_times(const char *name, struct event_times times)
+static void print_event_times(const char *name, struct event_times times, cl_ulong origin)
 {
-    fprintf(stderr, "  %-12s queued->submit %.3f, submit->start %.3f, execution %.3f ms\n",
+    fprintf(stderr,
+            "  %-12s queued->submit %.3f, submit->start %.3f, execution %.3f, interval [%.3f, %.3f] ms\n",
             name, (times.submitted - times.queued) / 1000000.0,
             (times.started - times.submitted) / 1000000.0,
-            (times.ended - times.started) / 1000000.0);
+            (times.ended - times.started) / 1000000.0,
+            (times.started - origin) / 1000000.0,
+            (times.ended - origin) / 1000000.0);
 }
 #endif
+
+struct image_tile {
+    cl_command_queue queue;
+    cl_kernel kernel;
+    cl_mem input, output;
+    cl_event write_event, kernel_event;
+    cl_uint input_row, output_row;
+    size_t input_bytes, output_bytes, pixels;
+};
 
 void host_fe(int filter_width,
              float *filter,
@@ -49,9 +61,22 @@ void host_fe(int filter_width,
              cl_context *context,
              cl_program *program)
 {
+    if (image_width <= 0 || image_height <= 0) return;
+
+    // A one-row image needs only one tile. All resources belong to this call.
+    const int tile_count = image_height > 1 ? 2 : 1;
+    struct image_tile tiles[2] = {0};
+    cl_event read_events[2] = {NULL, NULL};
+    cl_mem device_filter = NULL;
+    cl_int status = CL_SUCCESS;
+    cl_uint fw = (cl_uint)filter_width;
+    cl_uint height = (cl_uint)image_height;
+    cl_uint width = (cl_uint)image_width;
+    size_t row_bytes = (size_t)image_width * sizeof(float);
+    int radius = filter_width / 2;
 #ifdef HW6_PROFILE
-    struct timespec start, setup_done, writes_done, kernel_enqueued, read_enqueued, read_done, cleanup_done;
-    cl_event input_event = NULL, filter_event = NULL, kernel_event = NULL, read_event = NULL;
+    struct timespec start, setup_done, enqueued, completed, cleanup_done;
+    struct event_times write_times[2], kernel_times[2], read_times[2];
     const cl_queue_properties queue_properties[] = {
         CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0
     };
@@ -59,87 +84,126 @@ void host_fe(int filter_width,
 #else
     const cl_queue_properties *queue_properties = NULL;
 #endif
-    cl_int status;
-    size_t filter_size = (size_t)filter_width * filter_width;
-    cl_mem Input = NULL, Filter = NULL, Output = NULL;
-    cl_command_queue queue = clCreateCommandQueueWithProperties(*context, *device, queue_properties, &status);
-    cl_kernel kernel = clCreateKernel(*program, "convolution", &status);
 
-    size_t img_size = (size_t)image_width * image_height;
+    // Both queues read the same filter during this invocation.
+    device_filter = clCreateBuffer(*context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                   (size_t)filter_width * filter_width * sizeof(float),
+                                   filter, &status);
+    if (status != CL_SUCCESS) goto cleanup;
 
-#ifdef HW6_PROFILE
-    Input = clCreateBuffer(*context, CL_MEM_READ_ONLY, img_size * sizeof(float), NULL, &status);
-    CHECK(status, "clCreateBuffer input");
-    Filter = clCreateBuffer(*context, CL_MEM_READ_ONLY, filter_size * sizeof(float), NULL, &status);
-    CHECK(status, "clCreateBuffer filter");
-#else
-    Input = clCreateBuffer(*context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (img_size * sizeof(float)), input_image, &status);
-    Filter = clCreateBuffer(*context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (filter_size * sizeof(float)), filter, &status);
-#endif
-    Output = clCreateBuffer(*context, CL_MEM_WRITE_ONLY, (img_size * sizeof(float)), NULL, &status);
+    // Allocate both tiles before enqueueing work, so allocation cannot delay tile 1.
+    for (int index = 0; index < tile_count; ++index) {
+        struct image_tile *tile = &tiles[index];
+        int output_start = (int)((size_t)image_height * index / tile_count);
+        int output_end = (int)((size_t)image_height * (index + 1) / tile_count);
+        int input_start = output_start > radius ? output_start - radius : 0;
+        int input_end = radius < image_height - output_end ? output_end + radius : image_height;
+        tile->input_row = (cl_uint)input_start;
+        tile->output_row = (cl_uint)output_start;
+        tile->input_bytes = (size_t)(input_end - input_start) * row_bytes;
+        tile->output_bytes = (size_t)(output_end - output_start) * row_bytes;
+        tile->pixels = (size_t)(output_end - output_start) * image_width;
 
-    cl_uint fw = (cl_uint) filter_width;
-    cl_uint h = (cl_uint) image_height;
-    cl_uint w = (cl_uint) image_width;
+        tile->queue = clCreateCommandQueueWithProperties(*context, *device, queue_properties, &status);
+        if (status != CL_SUCCESS) goto cleanup;
+        tile->kernel = clCreateKernel(*program, "convolution", &status);
+        if (status != CL_SUCCESS) goto cleanup;
+        tile->input = clCreateBuffer(*context, CL_MEM_READ_ONLY, tile->input_bytes, NULL, &status);
+        if (status != CL_SUCCESS) goto cleanup;
+        tile->output = clCreateBuffer(*context, CL_MEM_WRITE_ONLY, tile->output_bytes, NULL, &status);
+        if (status != CL_SUCCESS) goto cleanup;
 
-    status = clSetKernelArg(kernel, 0, sizeof(Input), &Input);
-    status = clSetKernelArg(kernel, 1, sizeof(Filter), &Filter);
-    status = clSetKernelArg(kernel, 2, sizeof(Output), &Output);
-    status = clSetKernelArg(kernel, 3, sizeof(fw), &fw);
-    status = clSetKernelArg(kernel, 4, sizeof(h), &h);
-    status = clSetKernelArg(kernel, 5, sizeof(w), &w);
-
+        status = clSetKernelArg(tile->kernel, 0, sizeof(tile->input), &tile->input);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 1, sizeof(device_filter), &device_filter);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 2, sizeof(tile->output), &tile->output);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 3, sizeof(fw), &fw);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 4, sizeof(height), &height);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 5, sizeof(width), &width);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 6, sizeof(tile->input_row), &tile->input_row);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clSetKernelArg(tile->kernel, 7, sizeof(tile->output_row), &tile->output_row);
+        if (status != CL_SUCCESS) goto cleanup;
+    }
 #ifdef HW6_PROFILE
     clock_gettime(CLOCK_MONOTONIC, &setup_done);
-    status = clEnqueueWriteBuffer(queue, Input, CL_FALSE, 0, img_size * sizeof(float),
-                                  input_image, 0, NULL, &input_event);
-    CHECK(status, "clEnqueueWriteBuffer input");
-    status = clEnqueueWriteBuffer(queue, Filter, CL_FALSE, 0, filter_size * sizeof(float),
-                                  filter, 0, NULL, &filter_event);
-    CHECK(status, "clEnqueueWriteBuffer filter");
-    clock_gettime(CLOCK_MONOTONIC, &writes_done);
-    status = clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &img_size, NULL, 0, NULL, &kernel_event);
-    CHECK(status, "clEnqueueNDRangeKernel");
-    clock_gettime(CLOCK_MONOTONIC, &kernel_enqueued);
-    status = clEnqueueReadBuffer(queue, Output, CL_FALSE, 0, img_size * sizeof(float),
-                                 output_image, 0, NULL, &read_event);
-    CHECK(status, "clEnqueueReadBuffer");
-    clock_gettime(CLOCK_MONOTONIC, &read_enqueued);
-    status = clWaitForEvents(1, &read_event);
-    CHECK(status, "clWaitForEvents read");
-    clock_gettime(CLOCK_MONOTONIC, &read_done);
-    struct event_times input_times = get_event_times(input_event);
-    struct event_times filter_times = get_event_times(filter_event);
-    struct event_times kernel_times = get_event_times(kernel_event);
-    struct event_times read_times = get_event_times(read_event);
-    clReleaseEvent(input_event);
-    clReleaseEvent(filter_event);
-    clReleaseEvent(kernel_event);
-    clReleaseEvent(read_event);
-#else
-    status = clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &img_size, NULL, 0, NULL, NULL);
-    status = clEnqueueReadBuffer(queue, Output, CL_TRUE, 0, (img_size * sizeof(float)), output_image, 0, NULL, NULL);
 #endif
 
-    clReleaseMemObject(Input);
-    clReleaseMemObject(Output);
-    clReleaseMemObject(Filter);
-    clReleaseKernel(kernel);
-    clReleaseCommandQueue(queue);
+    for (int index = 0; index < tile_count; ++index) {
+        struct image_tile *tile = &tiles[index];
+        cl_event *write_event = NULL;
+        cl_event *kernel_event = NULL;
+#ifdef HW6_PROFILE
+        write_event = &tile->write_event;
+        kernel_event = &tile->kernel_event;
+#endif
+        // Each in-order queue handles one independent write -> kernel -> read chain.
+        status = clEnqueueWriteBuffer(tile->queue, tile->input, CL_FALSE, 0,
+                                      tile->input_bytes,
+                                      input_image + (size_t)tile->input_row * image_width,
+                                      0, NULL, write_event);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clEnqueueNDRangeKernel(tile->queue, tile->kernel, 1, NULL,
+                                        &tile->pixels, NULL, 0, NULL, kernel_event);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clEnqueueReadBuffer(tile->queue, tile->output, CL_FALSE, 0,
+                                     tile->output_bytes,
+                                     output_image + (size_t)tile->output_row * image_width,
+                                     0, NULL, &read_events[index]);
+        if (status != CL_SUCCESS) goto cleanup;
+        status = clFlush(tile->queue);
+        if (status != CL_SUCCESS) goto cleanup;
+    }
+#ifdef HW6_PROFILE
+    clock_gettime(CLOCK_MONOTONIC, &enqueued);
+#endif
+    status = clWaitForEvents((cl_uint)tile_count, read_events);
+    if (status != CL_SUCCESS) goto cleanup;
+#ifdef HW6_PROFILE
+    clock_gettime(CLOCK_MONOTONIC, &completed);
+    for (int index = 0; index < tile_count; ++index) {
+        write_times[index] = get_event_times(tiles[index].write_event);
+        kernel_times[index] = get_event_times(tiles[index].kernel_event);
+        read_times[index] = get_event_times(read_events[index]);
+    }
+#endif
+
+cleanup:
+    // On failure, finish pending transfers before the caller can free host memory.
+    for (int index = 0; index < tile_count; ++index) {
+        struct image_tile *tile = &tiles[index];
+        if (status != CL_SUCCESS && tile->queue) clFinish(tile->queue);
+        if (tile->write_event) clReleaseEvent(tile->write_event);
+        if (tile->kernel_event) clReleaseEvent(tile->kernel_event);
+        if (read_events[index]) clReleaseEvent(read_events[index]);
+        if (tile->input) clReleaseMemObject(tile->input);
+        if (tile->output) clReleaseMemObject(tile->output);
+        if (tile->kernel) clReleaseKernel(tile->kernel);
+        if (tile->queue) clReleaseCommandQueue(tile->queue);
+    }
+    if (device_filter) clReleaseMemObject(device_filter);
+    if (status != CL_SUCCESS) abort();
 #ifdef HW6_PROFILE
     clock_gettime(CLOCK_MONOTONIC, &cleanup_done);
     fprintf(stderr,
-            "host_fe host ms: setup %.3f, enqueue writes %.3f, enqueue kernel %.3f, enqueue read %.3f, wait read %.3f, cleanup/profiling %.3f, total %.3f\n",
-            elapsed_ms(start, setup_done),
-            elapsed_ms(setup_done, writes_done),
-            elapsed_ms(writes_done, kernel_enqueued),
-            elapsed_ms(kernel_enqueued, read_enqueued),
-            elapsed_ms(read_enqueued, read_done),
-            elapsed_ms(read_done, cleanup_done),
+            "host_fe host ms: setup %.3f, enqueue tiles %.3f, wait reads %.3f, cleanup/profiling %.3f, total %.3f\n",
+            elapsed_ms(start, setup_done), elapsed_ms(setup_done, enqueued),
+            elapsed_ms(enqueued, completed), elapsed_ms(completed, cleanup_done),
             elapsed_ms(start, cleanup_done));
-    print_event_times("input write", input_times);
-    print_event_times("filter write", filter_times);
-    print_event_times("kernel", kernel_times);
-    print_event_times("output read", read_times);
+    // All events use the same device clock; intervals expose overlap across queues.
+    cl_ulong origin = write_times[0].queued;
+    for (int index = 0; index < tile_count; ++index) {
+        fprintf(stderr, "tile %d: input row %u, output row %u, input bytes %zu, output bytes %zu\n",
+                index, tiles[index].input_row, tiles[index].output_row,
+                tiles[index].input_bytes, tiles[index].output_bytes);
+        print_event_times("input write", write_times[index], origin);
+        print_event_times("kernel", kernel_times[index], origin);
+        print_event_times("output read", read_times[index], origin);
+    }
 #endif
 }
