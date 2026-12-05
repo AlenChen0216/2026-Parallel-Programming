@@ -1,6 +1,6 @@
-__kernel void convolution(const __global float* input_image,
-                          __const __global float* filter,
-                          __global float* output_image,
+__kernel void convolution(__global const float* restrict input_image,
+                          __constant const float* restrict filter,
+                          __global float* restrict output_image,
                           const uint filter_width, const uint image_height, const uint image_width) 
 {
    size_t global_x = get_global_id(0), global_y = get_global_id(1);
