@@ -1,5 +1,5 @@
 __kernel void convolution(const __global float* input_image,
-                          const __global float* filter,
+                          __const __global float* filter,
                           __global float* output_image,
                           const uint filter_width, const uint image_height, const uint image_width) 
 {
